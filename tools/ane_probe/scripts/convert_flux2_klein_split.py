@@ -114,6 +114,15 @@ def rope(cfg, res, n_txt):
     return torch.cat([tc, ic]).float(), torch.cat([ts, isn]).float()
 
 
+def half_layout(m, args, ex):
+    """Half-split RoPE: q/k head dims permuted to [real | imag] (see check_rope_half.py). The cos/sin
+    passed in are already column-permuted by main(); this only rewrites the block weights."""
+    if getattr(args, "rope_layout", "interleaved") == "half":
+        from check_rope_half import to_half
+        to_half(m.block, args.q_chunks)
+    return m
+
+
 def build(name, cfg, args, st, cos, sin):
     dim = cfg["num_attention_heads"] * cfg["attention_head_dim"]
     n_img, n_txt = (args.res // 16) ** 2, args.txt
@@ -127,12 +136,12 @@ def build(name, cfg, args, st, cos, sin):
         return m, ex, ["latent", "text", "timestep"], ["img", "txt", "mod_img", "mod_txt", "mod_single", "temb"]
     if name.startswith("Double"):
         i = int(name[6:])
-        m = load_prefixed(Double(cfg, args.q_chunks), st, {f"transformer_blocks.{i}.": "block."})
+        m = half_layout(load_prefixed(Double(cfg, args.q_chunks), st, {f"transformer_blocks.{i}.": "block."}), args, None)
         ex = (r(1, n_img, dim), r(1, n_txt, dim), r(1, 1, 6 * dim) * 0.1, r(1, 1, 6 * dim) * 0.1, cos, sin)
         return m, ex, ["img", "txt", "mod_img", "mod_txt", "rope_cos", "rope_sin"], ["img_out", "txt_out"]
     if name.startswith("Single"):
         i = int(name[6:])
-        m = load_prefixed(Single(cfg, args.q_chunks), st, {f"single_transformer_blocks.{i}.": "block."})
+        m = half_layout(load_prefixed(Single(cfg, args.q_chunks), st, {f"single_transformer_blocks.{i}.": "block."}), args, None)
         ex = (r(1, n_txt + n_img, dim), r(1, 1, 3 * dim) * 0.1, cos, sin)
         return m, ex, ["hidden", "mod", "rope_cos", "rope_sin"], ["hidden_out"]
     m = load_prefixed(Final(cfg, n_txt), st, {"norm_out.": "norm_out.", "proj_out.": "proj_out."})
@@ -150,6 +159,10 @@ def main():
     ap.add_argument("-o", "--out", type=Path, required=True, help="scratch dir for .mlpackage files")
     ap.add_argument("--compile-into", type=Path, required=True)
     ap.add_argument("--only", default="", help="comma-separated stage names")
+    ap.add_argument("--rope-layout", choices=["half", "interleaved"], default="half",
+                    help="half: q/k head dims stored as [real | imag] (about 1/3 faster blocks on the ANE, "
+                         "same result); the rope_cos/sin tables are permuted to match, so block stages and "
+                         "tables of the two layouts must not be mixed")
     ap.add_argument("--keep-packages", action="store_true")
     args = ap.parse_args()
 
@@ -164,13 +177,17 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     args.compile_into.mkdir(parents=True, exist_ok=True)
     cos, sin = rope(cfg, args.res, args.txt)
+    if args.rope_layout == "half":
+        hd = cos.shape[1]
+        perm = torch.cat([torch.arange(0, hd, 2), torch.arange(1, hd, 2)])
+        cos, sin = cos[:, perm].contiguous(), sin[:, perm].contiguous()
     np.save(args.compile_into / "rope_cos.npy", cos.numpy().astype(np.float32))
     np.save(args.compile_into / "rope_sin.npy", sin.numpy().astype(np.float32))
     cos.numpy().astype("<f4").tofile(args.compile_into / "rope_cos.bin")  # raw float32 for the Swift pipeline
     sin.numpy().astype("<f4").tofile(args.compile_into / "rope_sin.bin")
     (args.compile_into / "flux2_klein.json").write_text(json.dumps({
         "resolution": args.res, "text_tokens": args.txt, "image_tokens": (args.res // 16) ** 2,
-        "q_chunks": args.q_chunks, "int8": args.int8, "stages": names if not args.only else None,
+        "q_chunks": args.q_chunks, "int8": args.int8, "rope_layout": args.rope_layout, "stages": names if not args.only else None,
         "double_blocks": cfg["num_layers"], "single_blocks": cfg["num_single_layers"]}, indent=1))
 
     for name in names:

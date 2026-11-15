@@ -11,7 +11,7 @@ MobileDiffuser is an open-source iOS app that runs large diffusion models
 entirely on the iPhone with **Core ML on the Apple Neural Engine (ANE)**:
 
 - **FLUX.2 Klein 4B** (4-step distilled), including its Qwen3-4B text encoder
-  and VAE — 1024 x 1024 in about 33 s.
+  and VAE — 1024 x 1024 in about 25 s.
 - **Stable Diffusion 3 Medium** (2-step and 4-step distilled) — 512 x 512 in
   about 9.4 s and 1024 x 1024 in about 31 s, with
   [ReSeed](https://twwinde.github.io/reseed-project-page/) for seed diversity.
@@ -84,8 +84,9 @@ iPhone 15 Pro, iOS 18.5, ANE-first (`cpuAndNeuralEngine`), warm runs.
 | SD3 Medium 2-step | 512 | — | — | — | ~5.6 s | ~86 MB |
 | SD3 Medium 4-step (+ ReSeed) | 512 | 0.7 s | 8.2 s | 0.4 s | ~9.4 s | ~58 MB |
 | SD3 Medium 4-step (+ ReSeed) | 1024 | 0.7 s | 25.2 s | 5.4 s | ~31 s | ~146 MB |
-| FLUX.2 Klein 4-step, full | 1024 | 2.3 s | 69.9 s | 4.7 s | ~77 s | ~185 MB |
-| FLUX.2 Klein 4-step, fast | 1024 | 1.7 s | 26.5 s | 4.7 s | ~33 s | ~220 MB |
+| FLUX.2 Klein 4-step | 512 | 1.7 s | 10.2 s | 0.5 s | ~12.5 s | ~110 MB |
+| FLUX.2 Klein 4-step, full | 1024 | 1.7 s | 46.8 s | 4.5 s | ~53 s | ~220 MB |
+| FLUX.2 Klein 4-step, fast | 1024 | 1.7 s | 18.9 s | 4.0 s | ~25 s | ~220 MB |
 
 - The first generation after install compiles the Core ML stages on the phone,
   once: about 45 s for SD3 Medium at 1024, about 3–4 minutes for FLUX.2 Klein.

@@ -15,22 +15,22 @@ Swift pipeline: `ml-stable-diffusion/swift/StableDiffusion/pipeline/Flux2KleinPi
 
 | Phase | First run | Warm |
 | --- | ---: | ---: |
-| Text encoding | 46.9 s | 2.3 s |
-| Denoising | 208.9 s | 69.9 s |
-| VAE (3x3 tiles) | 7.7 s | 4.7 s |
-| Total | ~264 s | ~77 s |
+| Text encoding | 46.9 s | 1.7 s |
+| Denoising | 208.9 s | 46.6-46.9 s |
+| VAE (3x3 tiles) | 7.7 s | 4.5 s |
+| Total | ~264 s | ~53 s |
 
-The first run includes ~194 s of one-time ANE compilation (37 stages). App memory stays around
-185 MB. Single-stage probes: text stage 23 ms, double / single block ~500 ms isolated (~640 / 620 ms
-inside the chain), VAE tile 327 ms; all ops on the ANE.
+The first run includes ~194 s of one-time ANE compilation (37 stages; first-run column measured
+before the RoPE change below, compile time per block is unchanged). App memory stays around
+200-220 MB. Single-stage probes: text stage 23 ms, double / single block 341 / 380 ms isolated,
+VAE tile 327 ms; all ops on the ANE.
 
-512 x 512 stages are converted and verified on the Mac only (single 512 blocks measured 80 / 91 ms
-on the iPhone); the full 512 chain has not been timed on device. The 2-step option runs the same
+512 x 512, 4 steps, warm, in the app: ~12.5 s (text 1.7 s, denoise 10.1-10.3 s, VAE 0.5 s). The 2-step option runs the same
 4-step weights on a 2-step schedule.
 
 ## Fast mode: low-resolution start, high-resolution finish
 
-A full 1024 step costs ~17.5 s on the phone, a 512 step ~2.7 s. The app's default for Klein at 1024
+A full 1024 step costs ~11.7 s on the phone, a 512 step ~2.6 s. The app's default for Klein at 1024
 ("Fast (512 → 1024)") runs the first 3 steps of the 512 schedule on the 512 stages, upsamples the
 clean-image estimate x2 (bicubic, in the unpatchified VAE latent space), re-noises it to the sigma where
 the last 1024 step starts (0.767), and runs only that last step on the 1024 stages. No retraining, no
@@ -38,8 +38,8 @@ new conversion — both stage sets already exist.
 
 | Mode (iPhone 15 Pro, warm, in the app) | Text | Denoise | VAE | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Full 1024, 4 steps | 2.3 s | 69.9 s | 4.7 s | ~77 s |
-| Fast (3 x 512 + 1 x 1024) | 1.7 s | 26.1-26.8 s | 4.7 s | ~33 s |
+| Full 1024, 4 steps | 1.7 s | 46.6-46.9 s | 4.5 s | ~53 s |
+| Fast (3 x 512 + 1 x 1024) | 1.7 s | 18.8-19.0 s | 3.9-4.1 s | ~25 s |
 
 Checked by eye on three prompts against full 1024 (sharp, no repeated texture, neon lettering
 correct); not a systematic evaluation. The composition comes from the 512 steps, so a seed does not
@@ -97,3 +97,32 @@ swift run -c release --package-path tools/sd3_ane_cli sd3-ane-cli --klein 1 --re
 
 Prebuilt folders are on Hugging Face (`coreml_flux2_klein_1024/`, `coreml_flux2_klein_512/`).
 FLUX.2 Klein 4B and Qwen3-4B are Apache-2.0.
+
+## RoPE layout: where a third of the block time went
+
+Cost breakdown of one 1024 single-stream block on the ANE (Mac M4 Pro, INT8, `attn_probe.py`):
+linear layers ~136 ms, rotary position embedding ~116 ms, q/k RMSNorm ~7 ms, attention itself ~91 ms
+(softmax ~63, Q.K^T ~13, P.V ~15). The diffusers RoPE stores (real, imag) pairs interleaved along the
+head dimension, so the rotation needs a rank-5 reshape / unbind / stack, which is slow on the ANE.
+
+The converter now uses a half-split layout (`--rope-layout half`, the default): the head dimensions
+of q and k are permuted to [all real | all imag]. Both get the same permutation, so q.k is unchanged;
+the permutation is folded into the q/k projection rows, the RMSNorm weights and the columns of the
+cos/sin tables, and the rotation becomes `x*cos + cat(-x_imag, x_real)*sin`. No extra parameters, no
+Swift change (the app just reads `rope_cos.bin` / `rope_sin.bin`).
+
+| 1024 block, real weights | Interleaved | Half-split |
+| --- | ---: | ---: |
+| Single, Mac M4 Pro | 353 ms | 240 ms |
+| Double, Mac M4 Pro | 346 ms | 226 ms |
+| Single, iPhone 15 Pro | 558 ms | 380 ms |
+| Double, iPhone 15 Pro | 501 ms | 341 ms |
+
+PyTorch fp32 relative difference between the layouts is 1e-7 (`check_rope_half.py`); images from
+the two stage sets differ by LPIPS 0.001-0.002. In the app (iPhone 15 Pro, warm): full 1024
+~77 s -> ~53 s, fast mode ~33 s -> ~25 s. Block stages and cos/sin tables of the two layouts must not
+be mixed; `flux2_klein.json` records `rope_layout`.
+
+Tried on top and not kept: softmax over a transposed score layout (slower), 12 or 24 query chunks
+(16 stays best at 1024). Pooled or windowed keys are faster but change the result and are untested
+for Klein.
