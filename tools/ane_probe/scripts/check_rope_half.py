@@ -69,6 +69,60 @@ class SingleHalf:
         return attn.to_out(torch.cat([o, attn.mlp_act_fn(mlp)], dim=-1))
 
 
+class SingleHalfSplit:
+    """SingleHalf with the two fused linears written as 3072-wide pieces (same maths, no wide tensors):
+    q, k, v and each third of the SwiGLU input get their own linear; the output projection is applied
+    per piece and summed. Wide intermediates (27648 / 12288 channels) cost the ANE ~25% of the block."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def __call__(self, attn, hidden_states, attention_mask=None, image_rotary_emb=None):
+        import torch.nn.functional as F
+        w, wo = attn.to_qkv_mlp_proj.weight, attn.to_out.weight
+        assert attn.to_qkv_mlp_proj.bias is None
+        d, mh = attn.inner_dim, attn.mlp_hidden_dim
+        q, k, v = (F.linear(hidden_states, w[i * d:(i + 1) * d]).unflatten(-1, (attn.heads, -1)) for i in range(3))
+        q, k = attn.norm_q(q), attn.norm_k(k)
+        o = _attend(rot_half(q, *image_rotary_emb), rot_half(k, *image_rotary_emb), v, self.n)
+        y = F.linear(o, wo[:, :d], attn.to_out.bias)
+        for i in range(mh // d):
+            a = F.linear(hidden_states, w[3 * d + i * d:3 * d + (i + 1) * d])
+            b = F.linear(hidden_states, w[3 * d + mh + i * d:3 * d + mh + (i + 1) * d])
+            y = y + F.linear(F.silu(a) * b, wo[:, d + i * d:d + (i + 1) * d])
+        return y
+
+
+class SplitFF(torch.nn.Module):
+    """Flux2FeedForward (linear_in -> SwiGLU -> linear_out) in pieces of the model width."""
+
+    def __init__(self, ff, width):
+        super().__init__()
+        self.ff, self.width = ff, width
+
+    def forward(self, x):
+        import torch.nn.functional as F
+        wi, wo = self.ff.linear_in.weight, self.ff.linear_out.weight
+        assert self.ff.linear_in.bias is None
+        inner, d = wo.shape[1], self.width
+        y = None
+        for i in range(inner // d):
+            m = F.silu(F.linear(x, wi[i * d:(i + 1) * d])) * F.linear(x, wi[inner + i * d:inner + (i + 1) * d])
+            t = F.linear(m, wo[:, i * d:(i + 1) * d], self.ff.linear_out.bias if i == 0 else None)
+            y = t if y is None else y + t
+        return y
+
+
+def split_linears(block, n):
+    """Install the split-linear variants (call after to_half)."""
+    attn = block.attn
+    if hasattr(attn, "to_qkv_mlp_proj"):
+        attn.set_processor(SingleHalfSplit(n))
+    else:
+        block.ff = SplitFF(block.ff, attn.inner_dim)
+        block.ff_context = SplitFF(block.ff_context, attn.inner_dim)
+
+
 @torch.no_grad()
 def to_half(block, n):
     """Permute q/k head dims in place and install the half-split processor."""
@@ -128,7 +182,15 @@ def main():
         print(f"[half] {name} torch fp32 rel = " + ", ".join(f"{((x - y).norm() / y.norm()).item():.2e}" for x, y in zip(n, r)), flush=True)
         if not a.convert:
             continue
-        for tag, m, e in (("stock", ref, ex), ("half", new, ex2)):
+        spl, _, _, _ = C.build(name, cfg, args, st, cos, sin)
+        spl.eval()
+        to_half(spl.block, a.q_chunks)
+        split_linears(spl.block, a.q_chunks)
+        with torch.no_grad():
+            n2 = spl(*ex2)
+        n2 = n2 if isinstance(n2, tuple) else (n2,)
+        print(f"[half] {name} split-linear torch fp32 rel = " + ", ".join(f"{((x - y).norm() / y.norm()).item():.2e}" for x, y in zip(n2, r)), flush=True)
+        for tag, m, e in (("half", new, ex2), ("split", spl, ex2)):
             with torch.no_grad():
                 tr = torch.jit.trace(m, e, strict=False)
             ml = ct.convert(tr, inputs=[ct.TensorType(name=i, shape=t.shape) for i, t in zip(ins, e)],

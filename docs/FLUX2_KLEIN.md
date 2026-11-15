@@ -16,21 +16,22 @@ Swift pipeline: `ml-stable-diffusion/swift/StableDiffusion/pipeline/Flux2KleinPi
 | Phase | First run | Warm |
 | --- | ---: | ---: |
 | Text encoding | 46.9 s | 1.7 s |
-| Denoising | 208.9 s | 46.6-46.9 s |
+| Denoising | 208.9 s | 34.3-38.3 s |
 | VAE (3x3 tiles) | 7.7 s | 4.5 s |
-| Total | ~264 s | ~53 s |
+| Total | ~264 s | ~41-45 s |
 
 The first run includes ~194 s of one-time ANE compilation (37 stages; first-run column measured
-before the RoPE change below, compile time per block is unchanged). App memory stays around
-200-220 MB. Single-stage probes: text stage 23 ms, double / single block 341 / 380 ms isolated,
+before the RoPE and split-linear changes below, compile time per block is unchanged). App memory
+stays around 220-230 MB. Single-stage probes: text stage 23 ms, single block 292 ms isolated,
 VAE tile 327 ms; all ops on the ANE.
 
-512 x 512, 4 steps, warm, in the app: ~12.5 s (text 1.7 s, denoise 10.1-10.3 s, VAE 0.5 s). The 2-step option runs the same
+512 x 512, 4 steps, warm, in the app: ~12.5 s (text 1.7 s, denoise 10.1-10.3 s, VAE 0.5 s), measured
+before the split-linear change (on the Mac that change takes 512 denoising from 6.1 s to 4.2 s). The 2-step option runs the same
 4-step weights on a 2-step schedule.
 
 ## Fast mode: low-resolution start, high-resolution finish
 
-A full 1024 step costs ~11.7 s on the phone, a 512 step ~2.6 s. The app's default for Klein at 1024
+A full 1024 step costs ~9 s on the phone, a 512 step ~2.5 s. The app's default for Klein at 1024
 ("Fast (512 → 1024)") runs the first 3 steps of the 512 schedule on the 512 stages, upsamples the
 clean-image estimate x2 (bicubic, in the unpatchified VAE latent space), re-noises it to the sigma where
 the last 1024 step starts (0.767), and runs only that last step on the 1024 stages. No retraining, no
@@ -38,8 +39,8 @@ new conversion — both stage sets already exist.
 
 | Mode (iPhone 15 Pro, warm, in the app) | Text | Denoise | VAE | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Full 1024, 4 steps | 1.7 s | 46.6-46.9 s | 4.5 s | ~53 s |
-| Fast (3 x 512 + 1 x 1024) | 1.7 s | 18.8-19.0 s | 3.9-4.1 s | ~25 s |
+| Full 1024, 4 steps | 1.7 s | 34.3-38.3 s | 4.5-4.8 s | ~41-45 s |
+| Fast (3 x 512 + 1 x 1024) | 1.7 s | 16.3-16.7 s | 4.2-4.5 s | ~22.5 s |
 
 Checked by eye on three prompts against full 1024 (sharp, no repeated texture, neon lettering
 correct); not a systematic evaluation. The composition comes from the 512 steps, so a seed does not
@@ -123,10 +124,40 @@ the two stage sets differ by LPIPS 0.001-0.002. In the app (iPhone 15 Pro, warm)
 ~77 s -> ~53 s, fast mode ~33 s -> ~25 s. Block stages and cos/sin tables of the two layouts must not
 be mixed; `flux2_klein.json` records `rope_layout`.
 
+## Split linears: wide tensors, not FLOPs
+
+After the RoPE change the linear part was the largest share of a block (198 of 378 ms on the phone).
+Most of that was not arithmetic. A single-stream block fuses its projections: one linear produces
+q, k, v and both SwiGLU inputs (3072 -> 27648, about 240 MB of fp16 activations at 1024, then split
+five ways), and the output projection runs on a 12288-wide concat of the attention result and the
+MLP activations. The ANE is slow on such wide intermediates.
+
+The converter now writes every piece as its own 3072-wide linear (`--linear-layout split`, the
+default): q, k, v and each third of the two SwiGLU inputs get a linear with the corresponding rows
+of the fused weight; the output projection is applied per piece (the corresponding columns) and
+summed, so nothing is concatenated or split. Double-stream blocks get the same treatment for their
+feed-forward layers. Same maths, same parameters, no Swift change.
+
+| 1024 block | Fused | Split |
+| --- | ---: | ---: |
+| Single, iPhone 15 Pro (random weights) | 378 ms | 292 ms |
+| Single, Mac M4 Pro (real weights) | 240 ms | 180 ms |
+| Double, Mac M4 Pro (real weights) | 226 ms | 183 ms |
+
+PyTorch fp32 relative difference 6e-7; the INT8 ANE error against PyTorch is slightly lower
+(5.4e-3 -> 5.2e-3) because each piece gets its own quantisation scales. For the same reason images
+are no longer near-identical to the previous stage set: one 512 comparison gave LPIPS 0.053 (same
+composition and sharpness, different fine detail). In the app (iPhone 15 Pro, warm): fast mode
+~24.6 s -> ~22.5 s, full 1024 ~53 s -> ~41-45 s (two runs: 40.8 s and 44.5 s).
+
+Partial splits help less (output side only 213 ms, both sides at full width 203 ms, Mac single
+block); pieces narrower than 3072 give nothing more; 1x1-convolution layout, token chunking and
+dropping the LayerNorm do not help (`linear_probe.py`).
+
 ## What is left in attention (experimental, not in the app)
 
-With the half-split RoPE, one 1024 single-stream block on the iPhone 15 Pro takes 378 ms: 198 ms of
-linear layers and about 180 ms of attention (on the Mac: softmax ~69 ms, Q.K^T ~22 ms, P.V ~9 ms of
+Measured before the split-linear change: with the half-split RoPE, one 1024 single-stream block on
+the iPhone 15 Pro takes 378 ms: 198 ms of linear layers and about 180 ms of attention (on the Mac: softmax ~69 ms, Q.K^T ~22 ms, P.V ~9 ms of
 a 237 ms block).
 
 **Exact rewrites: nothing left.** All of these give the same result and none is faster on the ANE

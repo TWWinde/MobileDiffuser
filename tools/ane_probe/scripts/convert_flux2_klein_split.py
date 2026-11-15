@@ -118,8 +118,10 @@ def half_layout(m, args, ex):
     """Half-split RoPE: q/k head dims permuted to [real | imag] (see check_rope_half.py). The cos/sin
     passed in are already column-permuted by main(); this only rewrites the block weights."""
     if getattr(args, "rope_layout", "interleaved") == "half":
-        from check_rope_half import to_half
+        from check_rope_half import split_linears, to_half
         to_half(m.block, args.q_chunks)
+        if getattr(args, "linear_layout", "fused") == "split":
+            split_linears(m.block, args.q_chunks)
     return m
 
 
@@ -164,6 +166,10 @@ def main():
                          "same result); the rope_cos/sin tables are permuted to match, so block stages and "
                          "tables of the two layouts must not be mixed")
     ap.add_argument("--keep-packages", action="store_true")
+    ap.add_argument("--linear-layout", choices=["split", "fused"], default="split",
+                    help="split: the fused q/k/v/MLP projections and the feed-forward layers are written as "
+                         "3072-wide pieces (same maths; the ANE is ~20-25%% faster without 27648-wide "
+                         "tensors). Needs --rope-layout half.")
     ap.add_argument("--attn", default="", help="EXPERIMENTAL approximate attention for the block stages "
                     "(kv2c, kv4c, focal_w16_p4, ...; see attn_probe.approx_attention). Changes the result.")
     args = ap.parse_args()
@@ -193,7 +199,7 @@ def main():
     sin.numpy().astype("<f4").tofile(args.compile_into / "rope_sin.bin")
     (args.compile_into / "flux2_klein.json").write_text(json.dumps({
         "resolution": args.res, "text_tokens": args.txt, "image_tokens": (args.res // 16) ** 2,
-        "q_chunks": args.q_chunks, "int8": args.int8, "rope_layout": args.rope_layout, "attn": args.attn or "exact", "stages": names if not args.only else None,
+        "q_chunks": args.q_chunks, "int8": args.int8, "rope_layout": args.rope_layout, "linear_layout": args.linear_layout if args.rope_layout == "half" else "fused", "attn": args.attn or "exact", "stages": names if not args.only else None,
         "double_blocks": cfg["num_layers"], "single_blocks": cfg["num_single_layers"]}, indent=1))
 
     for name in names:
