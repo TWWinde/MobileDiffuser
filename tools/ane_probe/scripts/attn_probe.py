@@ -26,13 +26,15 @@ import torch.nn.functional as F
 DIM, HEADS, HEAD_DIM = 3072, 24, 128
 
 
-def exact(q, k, v, n, stop=""):
+def exact(q, k, v, n, stop="", bias=None):
     q, k, v = (t.transpose(1, 2) for t in (q, k, v))  # [B,H,S,D]
     kt = k.transpose(-1, -2)
     size = math.ceil(q.shape[2] / n)
     outs = []
     for qc in q.split(size, dim=2):
         s = torch.matmul(qc * HEAD_DIM ** -0.5, kt)
+        if bias is not None:
+            s = s + bias
         if stop == "qk":
             outs.append(s[..., :HEAD_DIM])
         elif stop == "sm":
@@ -81,6 +83,25 @@ def focal(q, k, v, n_txt, grid, win, pool, strip, drop_far=False, txt_chunks=1):
     return o.transpose(0, 1).flatten(1, 2).unsqueeze(0)
 
 
+def approx_attention(mode, q, k, v, n_txt, grid, n_chunks):
+    """ANE-friendly approximate attention used by the real-weight converter (`--attn`).
+    kv{p}c: image K/V average-pooled p x p with a log(p*p) logit bias; focal_w{W}_p{P}: see focal()."""
+    if g := re.fullmatch(r"kv(\d+)c", mode):
+        p, h, d = int(g[1]), q.shape[2], q.shape[3]
+
+        def pool(x):
+            xi = x[0, n_txt:].permute(1, 2, 0).reshape(h, d, grid, grid)
+            xi = F.avg_pool2d(xi, p).reshape(h, d, -1).permute(2, 0, 1).unsqueeze(0)
+            return torch.cat([x[:, :n_txt], xi], dim=1)
+        kk, vv = pool(k), pool(v)
+        bias = torch.zeros(kk.shape[1])
+        bias[n_txt:] = math.log(p * p)
+        return exact(q, kk, vv, n_chunks, bias=bias)
+    if g := re.fullmatch(r"focal_w(\d+)_p(\d+)", mode):
+        return focal(q, k, v, n_txt, grid, int(g[1]), int(g[2]), 4)
+    raise ValueError(mode)
+
+
 class Proc:
     def __init__(self, mode, n_txt, grid):
         self.mode, self.n_txt, self.grid = mode, n_txt, grid
@@ -96,6 +117,40 @@ class Proc:
             outs = [torch.matmul(vt, torch.softmax(torch.matmul(kh, (qc * HEAD_DIM ** -0.5).transpose(-1, -2)), dim=-2))
                     for qc in qh.split(size, dim=2)]                # each [B,H,D,Sq]
             return torch.cat(outs, dim=3).permute(0, 3, 1, 2).flatten(2, 3)
+        if g := re.fullmatch(r"r3_(\d+)", m):    # rank-3 tensors, heads as batch
+            qh, kh, vh = (t[0].transpose(0, 1) for t in (q, k, v))   # [H,S,D]
+            kt = kh.transpose(1, 2)
+            size = math.ceil(qh.shape[1] / int(g[1]))
+            o = torch.cat([torch.matmul(torch.softmax(torch.matmul(qc * HEAD_DIM ** -0.5, kt), dim=-1), vh)
+                           for qc in qh.split(size, dim=1)], dim=1)
+            return o.transpose(0, 1).flatten(1, 2).unsqueeze(0)
+        if g := re.fullmatch(r"kc_(\d+)", m):    # keys on the channel axis: [H,K,1,Sq], softmax dim=1
+            qh, kh, vh = (t[0].transpose(0, 1) for t in (q, k, v))   # [H,S,D]
+            vt = vh.transpose(1, 2)                                  # [H,D,K]
+            size = math.ceil(qh.shape[1] / int(g[1]))
+            outs = []
+            for qc in qh.split(size, dim=1):
+                sc = torch.matmul(kh, (qc * HEAD_DIM ** -0.5).transpose(1, 2))   # [H,K,Sq]
+                pr = torch.softmax(sc.unsqueeze(2), dim=1).squeeze(2)
+                outs.append(torch.matmul(vt, pr))                    # [H,D,Sq]
+            return torch.cat(outs, dim=2).permute(2, 0, 1).flatten(1, 2).unsqueeze(0)
+        if g := re.fullmatch(r"hsplit(\d+)_(\d+)", m):   # heads split in groups, each group its own chunked attention
+            n_g, n_c = int(g[1]), int(g[2])
+            outs = [exact(a_, b_, c_, n_c) for a_, b_, c_ in zip(q.chunk(n_g, 2), k.chunk(n_g, 2), v.chunk(n_g, 2))]
+            return torch.cat(outs, dim=2)
+        if g := re.fullmatch(r"(expsum|expmax|expbound)(\d+)", m):
+            # softmax unrolled: normalise after P.V, on the [.., D] result instead of the [.., K] scores
+            qh, kh, vh = (t.transpose(1, 2) for t in (q, k, v))
+            kt = kh.transpose(-1, -2)
+            size = math.ceil(qh.shape[2] / int(g[2]))
+            outs = []
+            for qc in qh.split(size, dim=2):
+                sc = torch.matmul(qc * HEAD_DIM ** -0.5, kt)
+                if g[1] == "expmax":
+                    sc = sc - sc.amax(dim=-1, keepdim=True)
+                e = torch.exp(sc)
+                outs.append(torch.matmul(e, vh) / e.sum(dim=-1, keepdim=True))
+            return torch.cat(outs, dim=2).transpose(1, 2).flatten(2, 3)
         if m == "prep":      # keep q/k norm + RoPE alive, no score matrix
             return (v + q + k).flatten(2, 3)
         if m == "norope":    # exact attention maths but RoPE skipped (cost of RoPE)

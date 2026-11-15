@@ -164,7 +164,13 @@ def main():
                          "same result); the rope_cos/sin tables are permuted to match, so block stages and "
                          "tables of the two layouts must not be mixed")
     ap.add_argument("--keep-packages", action="store_true")
+    ap.add_argument("--attn", default="", help="EXPERIMENTAL approximate attention for the block stages "
+                    "(kv2c, kv4c, focal_w16_p4, ...; see attn_probe.approx_attention). Changes the result.")
     args = ap.parse_args()
+    if args.attn:
+        assert args.rope_layout == "half"
+        import check_rope_half
+        check_rope_half.ATTN = (args.attn, args.txt, args.res // 16)
 
     import coremltools as ct
     import coremltools.optimize.coreml as cto
@@ -187,7 +193,7 @@ def main():
     sin.numpy().astype("<f4").tofile(args.compile_into / "rope_sin.bin")
     (args.compile_into / "flux2_klein.json").write_text(json.dumps({
         "resolution": args.res, "text_tokens": args.txt, "image_tokens": (args.res // 16) ** 2,
-        "q_chunks": args.q_chunks, "int8": args.int8, "rope_layout": args.rope_layout, "stages": names if not args.only else None,
+        "q_chunks": args.q_chunks, "int8": args.int8, "rope_layout": args.rope_layout, "attn": args.attn or "exact", "stages": names if not args.only else None,
         "double_blocks": cfg["num_layers"], "single_blocks": cfg["num_single_layers"]}, indent=1))
 
     for name in names:

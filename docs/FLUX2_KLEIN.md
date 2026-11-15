@@ -123,6 +123,35 @@ the two stage sets differ by LPIPS 0.001-0.002. In the app (iPhone 15 Pro, warm)
 ~77 s -> ~53 s, fast mode ~33 s -> ~25 s. Block stages and cos/sin tables of the two layouts must not
 be mixed; `flux2_klein.json` records `rope_layout`.
 
-Tried on top and not kept: softmax over a transposed score layout (slower), 12 or 24 query chunks
-(16 stays best at 1024). Pooled or windowed keys are faster but change the result and are untested
-for Klein.
+## What is left in attention (experimental, not in the app)
+
+With the half-split RoPE, one 1024 single-stream block on the iPhone 15 Pro takes 378 ms: 198 ms of
+linear layers and about 180 ms of attention (on the Mac: softmax ~69 ms, Q.K^T ~22 ms, P.V ~9 ms of
+a 237 ms block).
+
+**Exact rewrites: nothing left.** All of these give the same result and none is faster on the ANE
+(Mac M4 Pro, 1024 single block, baseline 237 ms): softmax over a transposed score layout 315 ms,
+keys on the channel axis 269 ms, rank-3 tensors 240 ms, heads in 2 / 4 groups 242 / 247 ms, 12 / 24
+query chunks 271 / 254 ms, softmax unrolled into exp + P.V + late divide 230 ms (not overflow-safe;
+with a max subtraction 257 ms). The remaining cost is the exponential over ~455 M scores per block.
+
+**Fewer keys (changes the result).** Converted with real weights
+(`convert_flux2_klein_split.py --attn <mode>`, experimental) and used only for the last 1024 step
+of fast mode, all 25 blocks, six prompts, same seeds, compared with exact attention:
+
+| Variant | iPhone block | LPIPS vs exact | Verdict |
+| --- | ---: | ---: | --- |
+| exact | 378 ms | — | — |
+| `kv2c`: image K/V 2x2 average-pooled, +log 4 bias | 256 ms | 0.16-0.35 | visibly blurry, text ghosted — rejected |
+| `focal_w16_p4`: per 4-row strip, full-res keys in a 16-row window, 4x4-pooled keys elsewhere | 302 ms | 0.018-0.063 | looks equivalent |
+
+![Exact vs local-window vs pooled keys](images/klein-attention-approx.webp)
+
+Rows: exact, `focal_w16_p4`, `kv2c`; then 100% crops in the same order. iPhone block times are
+from random-weight probes; the in-app effect was not measured. `focal_w16_p4` would take fast mode
+from about 24.6 s to an estimated 22.7 s, at the price of a second 3.6 GB set of 1024 block stages
+(full 1024 still needs the exact ones), so it is **not adopted**. Even free attention would save
+only ~4.5 s of the 1024 step. Checked by eye and LPIPS on six images, not a systematic evaluation.
+
+Scripts: `attn_probe.py` (all variants, random weights), `check_rope_half.py` (`ATTN` hook),
+`eval_klein_attn_approx.py` (PyTorch route; never completed, see its docstring).

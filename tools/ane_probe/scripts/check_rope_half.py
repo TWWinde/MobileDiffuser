@@ -20,6 +20,16 @@ import convert_flux2_klein_split as C  # noqa: E402
 from flux2_probe import chunked_attention  # noqa: E402
 
 
+ATTN = None   # (mode, n_txt, grid) -> approximate attention from attn_probe.approx_attention; None = exact
+
+
+def _attend(q, k, v, n):
+    if ATTN is None:
+        return chunked_attention(q, k, v, n)
+    from attn_probe import approx_attention
+    return approx_attention(ATTN[0], q, k, v, ATTN[1], ATTN[2], n)
+
+
 def perm_for(heads, hd):
     p = torch.cat([torch.arange(0, hd, 2), torch.arange(1, hd, 2)])
     return p, torch.cat([h * hd + p for h in range(heads)])
@@ -41,7 +51,7 @@ class DoubleHalf:
         ek = attn.norm_added_k(u(attn.add_k_proj(encoder_hidden_states)))
         ev = u(attn.add_v_proj(encoder_hidden_states))
         q, k, v = torch.cat([eq, q], 1), torch.cat([ek, k], 1), torch.cat([ev, v], 1)
-        o = chunked_attention(rot_half(q, *image_rotary_emb), rot_half(k, *image_rotary_emb), v, self.n)
+        o = _attend(rot_half(q, *image_rotary_emb), rot_half(k, *image_rotary_emb), v, self.n)
         t = encoder_hidden_states.shape[1]
         return attn.to_out[0](o[:, t:]), attn.to_add_out(o[:, :t])
 
@@ -55,7 +65,7 @@ class SingleHalf:
         qkv, mlp = torch.split(h, [3 * attn.inner_dim, attn.mlp_hidden_dim * attn.mlp_mult_factor], dim=-1)
         q, k, v = (t.unflatten(-1, (attn.heads, -1)) for t in qkv.chunk(3, dim=-1))
         q, k = attn.norm_q(q), attn.norm_k(k)
-        o = chunked_attention(rot_half(q, *image_rotary_emb), rot_half(k, *image_rotary_emb), v, self.n)
+        o = _attend(rot_half(q, *image_rotary_emb), rot_half(k, *image_rotary_emb), v, self.n)
         return attn.to_out(torch.cat([o, attn.mlp_act_fn(mlp)], dim=-1))
 
 
