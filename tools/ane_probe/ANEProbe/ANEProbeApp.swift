@@ -496,7 +496,9 @@ struct ANEProbeApp: App {
     init() {
         setvbuf(stdout, nil, _IOLBF, 0)
         let args = ProcessInfo.processInfo.arguments
-        if let i = args.firstIndex(of: "--kbench"), i + 2 < args.count {
+        if let i = args.firstIndex(of: "--wan") {
+            WanMode.start(Array(args[(i + 1)...]))          // Wan2.2 / umT5 modes, see WanMode.swift
+        } else if let i = args.firstIndex(of: "--kbench"), i + 2 < args.count {
             let chain = args[i + 1], stage = args[i + 2]
             Task.detached {
                 _ = await runKleinBench(chain, stage: stage, n: 8)

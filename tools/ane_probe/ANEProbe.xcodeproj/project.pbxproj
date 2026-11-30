@@ -9,6 +9,8 @@
 /* Begin PBXBuildFile section */
 		A10000000000000000000001 /* ANEProbeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* ANEProbeApp.swift */; };
 		A10000000000000000000002 /* Models in Resources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* Models */; };
+		A10000000000000000000003 /* WanMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005 /* WanMode.swift */; };
+		A10000000000000000000004 /* wan_probe_run.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* wan_probe_run.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -16,6 +18,8 @@
 		A20000000000000000000002 /* Models */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Models; sourceTree = "<group>"; };
 		A20000000000000000000003 /* ANEProbe.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ANEProbe.entitlements; sourceTree = "<group>"; };
 		A20000000000000000000004 /* ANEProbe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ANEProbe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000005 /* WanMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WanMode.swift; sourceTree = "<group>"; };
+		A20000000000000000000006 /* wan_probe_run.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = wan_probe_run.swift; path = ../scripts/wan_probe_run.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -42,6 +46,8 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000001 /* ANEProbeApp.swift */,
+				A20000000000000000000005 /* WanMode.swift */,
+				A20000000000000000000006 /* wan_probe_run.swift */,
 				A20000000000000000000003 /* ANEProbe.entitlements */,
 			);
 			path = ANEProbe;
@@ -120,6 +126,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000001 /* ANEProbeApp.swift in Sources */,
+				A10000000000000000000003 /* WanMode.swift in Sources */,
+				A10000000000000000000004 /* wan_probe_run.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

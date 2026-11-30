@@ -4,9 +4,9 @@
 # killed by jetsam. Output: results/<model>.log
 set -uo pipefail
 cd "$(dirname "$0")"
-DEVICE="${DEVICE:?set DEVICE to your iPhone identifier (xcrun devicectl list devices)}"
+. ./device_env.sh
 APP=build/Build/Products/Release-iphoneos/ANEProbe.app
-BUNDLE="${BUNDLE:-com.example.ANEProbe}"
+BUNDLE="${BUNDLE:-$ANEPROBE_BUNDLE}"
 MODELS="${MODELS:-r512_sdpa r1024_qchunk16 r1024_qchunk8 r1024_splitkv10 r1024_sdpa}"
 PREDICT="${PREDICT:-5}"
 mkdir -p results

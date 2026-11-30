@@ -1,0 +1,313 @@
+{
+ "app": "MobileDiffuser app built from this branch (Release); iPhone 15 Pro, iOS 18.5",
+ "date": "2026-11-30",
+ "launch": "--wan-autorun --wan-prompt TEXT [--wan-noise-dir in/t5_<tag> | --wan-seed N] --wan-dump --wan-exit (run_app_on_device.sh)",
+ "runs": {
+  "app_p0_first2": {
+   "note": "first run after an install: every stage compiled on the phone; app was in the background twice (blocks 0 and 7 took ~94 s)",
+   "log": {
+    "timing": "text 78.7 s, denoise 1239.0 s (steps 1168.6/36.0/33.2 s), decode 0.7 s, video 0.2 s, total 1319.0 s (model load/wait 1215.5 s)",
+    "memory": "peak footprint 410 MB, peak RSS 397 MB, now 307 MB",
+    "thermal": "start nominal, end serious",
+    "started": "2026-11-30 09:38:15",
+    "background_events": 1
+   },
+   "parity": {
+    "ids_identical": true,
+    "tokens": 29,
+    "text_emb_identical": true,
+    "x0_step1.bin_identical": true,
+    "x0_step2.bin_identical": true,
+    "x0_step3.bin_identical": true,
+    "x0_final.bin_identical": true,
+    "frames_sha256": "fb61f372d0cce42aea7746829353db8ea4bc4da8cae5c10af03c16efca651686",
+    "frames_identical_to_reference": true
+   },
+   "timing": {
+    "phases_s": {
+     "decode": 0.739,
+     "denoise": 1238.956,
+     "load_or_wait": 1215.483,
+     "text": 78.706,
+     "total": 1318.526
+    },
+    "steps_s": [
+     1168.61,
+     36.013,
+     33.194
+    ],
+    "prefetch": true,
+    "peak_rss_mb": 396.5,
+    "tokens": 29,
+    "truncated": false,
+    "stage_totals_s": {
+     "Block": {
+      "calls": 90,
+      "load_s": 1140.239,
+      "predict_s": 99.684,
+      "wait_s": 93.766
+     },
+     "Head": {
+      "calls": 4,
+      "load_s": 1.024,
+      "predict_s": 0.109,
+      "wait_s": 0
+     },
+     "PatchEmbed": {
+      "calls": 4,
+      "load_s": 0.108,
+      "predict_s": 0.058,
+      "wait_s": 0
+     },
+     "T5Final": {
+      "calls": 1,
+      "load_s": 0.174,
+      "predict_s": 0.001,
+      "wait_s": 0
+     },
+     "T5Layer": {
+      "calls": 24,
+      "load_s": 77.077,
+      "predict_s": 0.735,
+      "wait_s": 0
+     },
+     "TaeDecoder": {
+      "calls": 1,
+      "load_s": 1.118,
+      "predict_s": 0.507,
+      "wait_s": 0
+     },
+     "TextProj": {
+      "calls": 1,
+      "load_s": 0.615,
+      "predict_s": 0.004,
+      "wait_s": 0.59
+     }
+    },
+    "block_load_s_min_median_max": [
+     0.053,
+     0.065,
+     93.729
+    ],
+    "block_predict_s_median": 1.076,
+    "t5_load_s_min_median_max": [
+     2.815,
+     3.157,
+     4.405
+    ],
+    "t5_predict_s_median": 0.0215
+   }
+  },
+  "app_p0_warm": {
+   "note": "warm, reference noise injected, prefetch on",
+   "log": {
+    "timing": "text 2.9 s, denoise 100.5 s (steps 33.0/33.3/34.2 s), decode 0.7 s, video 0.2 s, total 104.5 s (model load/wait 0.2 s)",
+    "memory": "peak footprint 399 MB, peak RSS 431 MB, now 297 MB",
+    "thermal": "start serious, end serious",
+    "started": "2026-11-30 10:01:43",
+    "background_events": 0
+   },
+   "parity": {
+    "ids_identical": true,
+    "tokens": 29,
+    "text_emb_identical": true,
+    "x0_step1.bin_identical": true,
+    "x0_step2.bin_identical": true,
+    "x0_step3.bin_identical": true,
+    "x0_final.bin_identical": true,
+    "frames_sha256": "fb61f372d0cce42aea7746829353db8ea4bc4da8cae5c10af03c16efca651686",
+    "frames_identical_to_reference": true
+   },
+   "timing": {
+    "phases_s": {
+     "decode": 0.671,
+     "denoise": 100.46,
+     "load_or_wait": 0.222,
+     "text": 2.867,
+     "total": 104.089
+    },
+    "steps_s": [
+     32.974,
+     33.287,
+     34.153
+    ],
+    "prefetch": true,
+    "peak_rss_mb": 431.2,
+    "tokens": 29,
+    "truncated": false,
+    "stage_totals_s": {
+     "Block": {
+      "calls": 90,
+      "load_s": 5.299,
+      "predict_s": 98.741,
+      "wait_s": 0.123
+     },
+     "Head": {
+      "calls": 4,
+      "load_s": 0.015,
+      "predict_s": 0.103,
+      "wait_s": 0
+     },
+     "PatchEmbed": {
+      "calls": 4,
+      "load_s": 0.025,
+      "predict_s": 0.02,
+      "wait_s": 0
+     },
+     "T5Final": {
+      "calls": 1,
+      "load_s": 0.097,
+      "predict_s": 0.001,
+      "wait_s": 0
+     },
+     "T5Layer": {
+      "calls": 24,
+      "load_s": 2.38,
+      "predict_s": 2.702,
+      "wait_s": 0
+     },
+     "TaeDecoder": {
+      "calls": 1,
+      "load_s": 0.042,
+      "predict_s": 0.454,
+      "wait_s": 0
+     },
+     "TextProj": {
+      "calls": 1,
+      "load_s": 0.029,
+      "predict_s": 0.009,
+      "wait_s": 0.023
+     }
+    },
+    "block_load_s_min_median_max": [
+     0.039,
+     0.058,
+     0.107
+    ],
+    "block_predict_s_median": 1.0905,
+    "t5_load_s_min_median_max": [
+     0.035,
+     0.102,
+     0.105
+    ],
+    "t5_predict_s_median": 0.112
+   }
+  },
+  "app_egret_seed42": {
+   "note": "warm, Chinese prompt tokenised on the phone, seed 42 noise from TorchRandomSource",
+   "log": {
+    "timing": "text 2.8 s, denoise 110.0 s (steps 35.4/37.3/37.2 s), decode 0.8 s, video 0.2 s, total 114.2 s (model load/wait 0.2 s)",
+    "memory": "peak footprint 416 MB, peak RSS 451 MB, now 313 MB",
+    "thermal": "start serious, end serious",
+    "started": "2026-11-30 10:03:36",
+    "background_events": 0
+   },
+   "checks": {
+    "ids_identical": true,
+    "tokens": 34,
+    "text_emb_identical": true,
+    "x0_final": {
+     "nonfinite": 0,
+     "max_abs": 5.481512546539307,
+     "rms": 0.87659581521245
+    }
+   },
+   "timing": {
+    "phases_s": {
+     "decode": 0.784,
+     "denoise": 109.978,
+     "load_or_wait": 0.239,
+     "text": 2.795,
+     "total": 113.726
+    },
+    "steps_s": [
+     35.416,
+     37.341,
+     37.174
+    ],
+    "prefetch": true,
+    "peak_rss_mb": 451.1,
+    "tokens": 34,
+    "truncated": false,
+    "stage_totals_s": {
+     "Block": {
+      "calls": 90,
+      "load_s": 6.123,
+      "predict_s": 108.106,
+      "wait_s": 0.144
+     },
+     "Head": {
+      "calls": 4,
+      "load_s": 0.014,
+      "predict_s": 0.111,
+      "wait_s": 0
+     },
+     "PatchEmbed": {
+      "calls": 4,
+      "load_s": 0.026,
+      "predict_s": 0.022,
+      "wait_s": 0
+     },
+     "T5Final": {
+      "calls": 1,
+      "load_s": 0.071,
+      "predict_s": 0.001,
+      "wait_s": 0
+     },
+     "T5Layer": {
+      "calls": 24,
+      "load_s": 2.288,
+      "predict_s": 2.629,
+      "wait_s": 0
+     },
+     "TaeDecoder": {
+      "calls": 1,
+      "load_s": 0.049,
+      "predict_s": 0.543,
+      "wait_s": 0
+     },
+     "TextProj": {
+      "calls": 1,
+      "load_s": 0.027,
+      "predict_s": 0.011,
+      "wait_s": 0.021
+     }
+    },
+    "block_load_s_min_median_max": [
+     0.037,
+     0.071,
+     0.111
+    ],
+    "block_predict_s_median": 1.217,
+    "t5_load_s_min_median_max": [
+     0.033,
+     0.098,
+     0.1
+    ],
+    "t5_predict_s_median": 0.11
+   }
+  },
+  "app_p0_reinstall": {
+   "note": "started right after reinstalling the app: text encoder took ~87 s again and blocks recompiled, i.e. reinstalling invalidates the on-device compile cache (the data container path changes with every developer install)",
+   "log": {
+    "started": "2026-11-30 10:06:23",
+    "background_events": 4
+   }
+  }
+ },
+ "mp4_written_on_phone": {
+  "frames": 81,
+  "width": 832,
+  "height": 480,
+  "fps": 24,
+  "psnr_vs_raw_frames_db": {
+   "min": 39.9,
+   "mean": 41.4
+  }
+ },
+ "findings": [
+  "All in-app outputs with injected reference noise are bit-identical to the Mac / probe reference (ids from the Swift tokenizer, text embedding, x0 of every step, final latent, frame sha256).",
+  "The compile cache is not shared between apps and is lost when the app is reinstalled.",
+  "While the app is in the background the run slows down or is suspended (one block load took 420 s)."
+ ]
+}
