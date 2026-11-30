@@ -4,6 +4,7 @@ import Foundation
 enum ModelFamily: String, CaseIterable, Hashable, Identifiable {
     case sd3Medium
     case flux2Klein
+    case wan22
 
     var id: String { rawValue }
 
@@ -11,6 +12,7 @@ enum ModelFamily: String, CaseIterable, Hashable, Identifiable {
         switch self {
         case .sd3Medium: return "SD3M"
         case .flux2Klein: return "FLUX.2 Klein"
+        case .wan22: return "Wan2.2 Video"
         }
     }
 }
@@ -26,6 +28,9 @@ enum DiffusionModelKind: String, CaseIterable, Hashable, Identifiable {
     /// on a 2-step schedule: faster, lower quality.
     case flux2KleinTwoStep
     case flux2KleinFourStep
+    /// FastWan2.2 TI2V-5B text-to-video, 3 steps, 81 frames of 832x480 (see Wan22Pipeline). One fixed
+    /// resource folder regardless of the resolution picker (which is hidden for this model).
+    case wan22ThreeStep
 
     var id: String { rawValue }
 
@@ -37,6 +42,7 @@ enum DiffusionModelKind: String, CaseIterable, Hashable, Identifiable {
         case (.sd3Medium, _): return .sd3MediumFourStep
         case (.flux2Klein, 2): return .flux2KleinTwoStep
         case (.flux2Klein, _): return .flux2KleinFourStep
+        case (.wan22, _): return .wan22ThreeStep
         }
     }
 
@@ -44,10 +50,16 @@ enum DiffusionModelKind: String, CaseIterable, Hashable, Identifiable {
         switch self {
         case .sd3MediumTwoStep, .sd3MediumFourStep: return .sd3Medium
         case .flux2KleinTwoStep, .flux2KleinFourStep: return .flux2Klein
+        case .wan22ThreeStep: return .wan22
         }
     }
 
     var isKlein: Bool { family == .flux2Klein }
+
+    var isWan: Bool { family == .wan22 }
+
+    /// Folder of the side-loaded Wan2.2 resources (not hosted for download).
+    static let wanResourceFolderName = "coreml_wan22_5b_480x832_81f"
 
     /// Kinds served by the SD3 pipeline and its shared download button.
     static var sd3Kinds: [DiffusionModelKind] { [.sd3MediumTwoStep, .sd3MediumFourStep] }
@@ -61,6 +73,7 @@ enum DiffusionModelKind: String, CaseIterable, Hashable, Identifiable {
         switch self {
         case .sd3MediumTwoStep, .flux2KleinTwoStep: return 2
         case .sd3MediumFourStep, .flux2KleinFourStep: return 4
+        case .wan22ThreeStep: return 3
         }
     }
 
@@ -68,6 +81,7 @@ enum DiffusionModelKind: String, CaseIterable, Hashable, Identifiable {
         switch family {
         case .sd3Medium: return "SD3 Medium \(stepCount)-Step"
         case .flux2Klein: return "FLUX.2 Klein 4B \(stepCount)-Step"
+        case .wan22: return "Wan2.2 TI2V-5B 3-Step"
         }
     }
 
@@ -75,11 +89,13 @@ enum DiffusionModelKind: String, CaseIterable, Hashable, Identifiable {
 
     /// Label of the resource set in Settings.
     var resourceLabel: String {
-        isKlein ? "FLUX.2 Klein" : "SD3M \(stepCount)-step"
+        if isWan { return "Wan2.2 TI2V-5B" }
+        return isKlein ? "FLUX.2 Klein" : "SD3M \(stepCount)-step"
     }
 
     var shortName: String {
-        isKlein ? "Klein-\(stepCount)" : "SD3-\(stepCount)"
+        if isWan { return "Wan-3" }
+        return isKlein ? "Klein-\(stepCount)" : "SD3-\(stepCount)"
     }
 
     var guidanceScale: Float {
@@ -102,6 +118,8 @@ enum DiffusionModelKind: String, CaseIterable, Hashable, Identifiable {
             return resolution.sd3MediumFourStepResourceFolderName
         case .flux2KleinTwoStep, .flux2KleinFourStep:
             return "coreml_flux2_klein_\(resolution.rawValue)"
+        case .wan22ThreeStep:
+            return Self.wanResourceFolderName
         }
     }
 

@@ -74,6 +74,7 @@ enum SD3PipelineLoader {
 
     /// Kind-aware resource check (FLUX.2 Klein has its own file set).
     static func missingResources(at url: URL, for kind: DiffusionModelKind) -> [String] {
+        if kind.isWan { return Wan22Pipeline.missingResources(at: url) }
         guard kind.isKlein else { return missingResources(at: url) }
         return Flux2KleinPipeline.missingResources(at: url)
     }

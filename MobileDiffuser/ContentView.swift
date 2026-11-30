@@ -1,6 +1,7 @@
 import SwiftUI
 @preconcurrency import StableDiffusion
 import CoreML
+import AVKit
 
 @MainActor
 class DiffusionViewModel: ObservableObject {
@@ -29,6 +30,14 @@ class DiffusionViewModel: ObservableObject {
     private var pipeline: (any StableDiffusionPipelineProtocol)?
     private var kleinPipeline: Flux2KleinPipeline?
     private var kleinLowPipeline: Flux2KleinPipeline?
+    private var wanPipeline: Wan22Pipeline?
+    /// Last Wan2.2 video (Documents/wan22_last.mp4) produced in this session; shown with a looping player.
+    @Published private(set) var wanVideoURL: URL?
+    /// Bumped for every new video so the player is rebuilt even though the file name stays the same.
+    @Published private(set) var wanVideoVersion = 0
+    private var wanLastTime: Double = 0
+    private var wanLastMemoryMB: Double = 0
+    private var wanAutorunStarted = false
     /// FLUX.2 Klein at 1024: run all but the last step at 512, then finish at 1024 (about 2.5x faster).
     @Published var kleinFast: Bool = true
 
@@ -145,6 +154,10 @@ class DiffusionViewModel: ObservableObject {
     }
 
     private func validateSD3Resources() {
+        if selectedModel.isWan {
+            validateWanResources()
+            return
+        }
         let folderName = selectedModel.resourceFolderName(for: resolution)
         let resolved = selectedModel.isKlein
             ? SD3PipelineLoader.resolveKleinResourceURL(folderName: folderName)
@@ -171,6 +184,31 @@ class DiffusionViewModel: ObservableObject {
         print("[\(selectedModel.shortName)] \(resolution.label) resources at \(url.path)")
     }
 
+    /// Wan2.2: one side-loaded folder (models folder first, then the app bundle), no resolution choice.
+    private func validateWanResources() {
+        let folderName = DiffusionModelKind.wanResourceFolderName
+        guard let url = SD3PipelineLoader.resolveKleinResourceURL(folderName: folderName) else {
+            errorMessage = "Wan2.2 resources not found. Side-load the folder \(folderName) (see Settings)."
+            statusMessage = "\(selectedModel.displayName) resources not found. They are side-loaded, not downloaded."
+            resourceURL = nil
+            isResourcesValid = false
+            wanLog("resources not found (\(folderName))")
+            return
+        }
+        let missing = Wan22Pipeline.missingResources(at: url)
+        resourceURL = url
+        isResourcesValid = missing.isEmpty
+        if missing.isEmpty {
+            statusMessage = "\(selectedModel.displayName) models found at \(url.lastPathComponent). The first run on a device compiles every stage for the Neural Engine once (about 19 minutes on iPhone 15 Pro); later runs take about 2 minutes."
+            errorMessage = nil
+        } else {
+            statusMessage = "\(selectedModel.displayName) resources incomplete: \(missing.joined(separator: ", "))"
+            let shown = missing.prefix(4).joined(separator: ", ") + (missing.count > 4 ? " … (\(missing.count) files)" : "")
+            errorMessage = "Missing Wan2.2 resources: \(shown)"
+        }
+        wanLog("resources at \(url.path), missing \(missing.count)")
+    }
+
     private func cacheCurrentGeneratedImage() {
         guard let generatedImage else { return }
         generatedImagesByModel[snapshotKey] = GeneratedImageSnapshot(
@@ -181,6 +219,14 @@ class DiffusionViewModel: ObservableObject {
     }
 
     private func restoreGeneratedImage() {
+        if selectedModel.isWan {
+            generatedImage = nil
+            generationTime = wanVideoURL != nil ? wanLastTime : 0
+            elapsedGenerationTime = generationTime
+            memoryFootprintMB = wanVideoURL != nil ? wanLastMemoryMB : 0
+            errorMessage = nil
+            return
+        }
         if let snapshot = generatedImagesByModel[snapshotKey] {
             generatedImage = snapshot.image
             generationTime = snapshot.generationTime
@@ -199,6 +245,12 @@ class DiffusionViewModel: ObservableObject {
     /// frees ANE/GPU resources. Use on memory warnings or before retrying with
     /// a different compute-units profile.
     func unloadPipeline(reason: String) {
+        if wanPipeline != nil {
+            // Wan keeps no Core ML model resident between runs; dropping it frees the tokenizer.
+            wanPipeline = nil
+            loadedModel = nil
+            print("[Wan] Pipeline unloaded (\(reason))")
+        }
         if kleinPipeline != nil {
             // Klein keeps no Core ML model resident between runs; dropping it frees the tokenizer.
             kleinPipeline = nil
@@ -274,13 +326,23 @@ class DiffusionViewModel: ObservableObject {
     }
 
     func generate() async {
-        guard !prompt.isEmpty, let resourceURL, isResourcesValid else { return }
+        guard !prompt.isEmpty, let resourceURL, isResourcesValid, !isGenerating else { return }
 
         isGenerating = true
         isCancelling = false
         cancelFlag.set(false)
         errorMessage = nil
+        // Keep the screen awake while any model generates; every model path below returns through here, so
+        // the defer restores it after success, failure and cancellation alike.
+        let previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled }
         let startTime = startGenerationTimer()
+
+        if selectedModel.isWan {
+            await generateWan(resourceURL: resourceURL, startTime: startTime)
+            return
+        }
 
         if selectedModel.isKlein {
             await generateKlein(resourceURL: resourceURL, startTime: startTime)
@@ -466,6 +528,233 @@ extension DiffusionViewModel {
     }
 }
 
+
+/// `[Wan] ...` lines on stdout, flushed so `devicectl ... --console` shows them immediately.
+func wanLog(_ s: String) {
+    print("[Wan] \(s)")
+    fflush(stdout)
+}
+
+/// `[App] ...` lifecycle lines on stdout (flushed).
+func appLog(_ s: String) {
+    print("[App] \(s)")
+    fflush(stdout)
+}
+
+/// Headless verification hooks (launch arguments; inert unless present):
+///   --wan-autorun            select Wan2.2 and start one generation as soon as the UI is up
+///   --wan-prompt TEXT        prompt for that run
+///   --wan-seed N             noise seed (default random)
+///   --wan-noise-dir DIR      Documents/DIR/noise_init.bin, noise_1.bin, noise_2.bin injected instead of seed noise
+///   --wan-dump               debug dump to Documents/wan22_debug/
+///   --wan-exit               exit(0) after the run finishes or fails
+struct WanLaunchOptions {
+    var autorun = false, dump = false, exitAfterRun = false
+    var prompt: String?, seed: UInt32?, noiseDir: String?
+
+    static let current: WanLaunchOptions = {
+        let a = ProcessInfo.processInfo.arguments
+        func value(_ k: String) -> String? {
+            guard let i = a.firstIndex(of: k), i + 1 < a.count else { return nil }
+            return a[i + 1]
+        }
+        var o = WanLaunchOptions()
+        o.autorun = a.contains("--wan-autorun")
+        o.dump = a.contains("--wan-dump")
+        o.exitAfterRun = a.contains("--wan-exit")
+        o.prompt = value("--wan-prompt")
+        o.seed = value("--wan-seed").flatMap { UInt32($0) }
+        o.noiseDir = value("--wan-noise-dir")
+        return o
+    }()
+}
+
+extension ProcessInfo.ThermalState {
+    var label: String {
+        switch self {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
+extension DiffusionViewModel {
+    static var documentsURL: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    static var wanVideoFileURL: URL { documentsURL.appending(path: "wan22_last.mp4") }
+
+    /// `--wan-autorun`: select Wan2.2 and start one generation (once per launch).
+    func startWanAutorunIfRequested() {
+        let opts = WanLaunchOptions.current
+        guard opts.autorun, !wanAutorunStarted else { return }
+        wanAutorunStarted = true
+        wanLog("autorun requested")
+        selectModel(.wan22ThreeStep)
+        if let p = opts.prompt { prompt = p }
+        guard isResourcesValid, resourceURL != nil, !prompt.isEmpty else {
+            wanLog("ERROR: autorun cannot start: \(errorMessage ?? statusMessage)")
+            exitIfRequested()
+            return
+        }
+        Task { await generate() }
+    }
+
+    fileprivate func exitIfRequested() {
+        guard WanLaunchOptions.current.exitAfterRun else { return }
+        wanLog("exit requested (--wan-exit)")
+        fflush(stdout)
+        exit(0)
+    }
+
+    fileprivate func generateWan(resourceURL: URL, startTime: CFAbsoluteTime) async {
+        let opts = WanLaunchOptions.current
+        let thermalStart = ProcessInfo.processInfo.thermalState
+        wanVideoURL = nil                                   // release the old player before the file is replaced
+        do {
+            if wanPipeline == nil {
+                statusMessage = "Loading Wan2.2 tokenizer…"
+                let tl = CFAbsoluteTimeGetCurrent()
+                let built = try await Task.detached(priority: .userInitiated) { () -> Wan22Pipeline in
+                    let config = MLModelConfiguration()
+                    config.computeUnits = .cpuAndNeuralEngine
+                    return try Wan22Pipeline(resourcesAt: resourceURL, configuration: config)
+                }.value
+                wanPipeline = built
+                loadedModel = selectedModel
+                wanLog(String(format: "pipeline ready (tokenizer %.2f s)", CFAbsoluteTimeGetCurrent() - tl))
+            }
+            guard let wan = wanPipeline else { return }
+            let prompt = self.prompt
+            let seed = opts.seed ?? UInt32.random(in: UInt32.min...UInt32.max)
+            let truncated = wan.tokenize(prompt).truncated
+            let note = truncated ? " (prompt truncated to \(Wan22Pipeline.maxTokens) tokens)" : ""
+            let docs = Self.documentsURL
+            let noiseDir = opts.noiseDir.map { docs.appending(path: $0, directoryHint: .isDirectory) }
+            let dumpDir = opts.dump ? docs.appending(path: "wan22_debug", directoryHint: .isDirectory) : nil
+            wanLog("start: thermal \(thermalStart.label), seed \(seed)\(noiseDir != nil ? ", noise from \(noiseDir!.path)" : ""), "
+                   + "dump \(dumpDir?.path ?? "off")\(note)")
+            wanLog("prompt: \(prompt)")
+            MemoryProbe.log("before Wan generate")
+            let cancelFlag = self.cancelFlag
+            let (video, timings) = try await Task.detached(priority: .userInitiated) { [weak self] () -> (Wan22Pipeline.Video, Wan22Pipeline.Timings) in
+                var noise: [[Float]]? = nil
+                if let nd = noiseDir {
+                    noise = try ["noise_init.bin", "noise_1.bin", "noise_2.bin"].map { name -> [Float] in
+                        let d = try Data(contentsOf: nd.appending(path: name))
+                        guard d.count == Wan22Pipeline.latentCount * 4 else {
+                            throw Wan22Pipeline.WanError.badInput("\(name): \(d.count) bytes")
+                        }
+                        var a = [Float](repeating: 0, count: Wan22Pipeline.latentCount)
+                        _ = a.withUnsafeMutableBytes { d.copyBytes(to: $0) }
+                        return a
+                    }
+                }
+                var lastStatus = ""
+                // True while stages are being compiled for the ANE (first run on a device): shown in the status
+                // line so a slow first run is not mistaken for slow inference.
+                var compiling = false
+                let v = try wan.generate(prompt: prompt, seed: seed, noise: noise, dumpDirectory: dumpDir,
+                                         isCancelled: { cancelFlag.isSet }) { phase in
+                    var text: String? = nil
+                    switch phase {
+                    case .encodingText(let layer, let total):
+                        text = "Encoding prompt (umT5 on ANE) · layer \(layer)/\(total)"
+                        if layer == 1 { wanLog("phase: text encoder") }
+                    case .denoising(let step, let totalSteps, let block, let totalBlocks):
+                        text = "Denoising step \(step)/\(totalSteps) · block \(block)/\(totalBlocks)"
+                        if block == 1 { wanLog("phase: denoising step \(step)/\(totalSteps)") }
+                    case .decoding:
+                        text = "Decoding video…"
+                        wanLog("phase: decoding")
+                    case .stageFinished(let st):
+                        compiling = st.loadSeconds > 2
+                        if st.loadSeconds > 5 {
+                            wanLog(String(format: "stage %@ loaded in %.1f s (waited %.1f s; first use compiles it for the ANE)",
+                                          st.name, st.loadSeconds, st.waitSeconds))
+                        }
+                    }
+                    if let text, text != lastStatus {
+                        lastStatus = text
+                        let shown = text
+                            + (compiling ? "\nFirst run on this device: compiling each stage for the Neural Engine (one time, about 30 s per block). Keep the app in the foreground." : "")
+                            + note
+                        Task { @MainActor [weak self] in
+                            if self?.isCancelling == false { self?.statusMessage = shown }
+                        }
+                    }
+                }
+                return (v, wan.lastTimings)
+            }.value
+            statusMessage = "Writing video…" + note
+            wanLog("phase: writing video")
+            let url = Self.wanVideoFileURL
+            let tv = CFAbsoluteTimeGetCurrent()
+            try await Task.detached(priority: .userInitiated) {
+                try MP4VideoWriter.write(rgbFrames: video.frames, frameCount: video.frameCount, width: video.width,
+                                         height: video.height, fps: Wan22Pipeline.fps, to: url)
+            }.value
+            let videoS = CFAbsoluteTimeGetCurrent() - tv
+            let finalTime = CFAbsoluteTimeGetCurrent() - startTime
+            wanLog(String(format: "timing: text %.1f s, denoise %.1f s (steps %@ s), decode %.1f s, video %.1f s, total %.1f s (model load/wait %.1f s)",
+                          timings.text, timings.denoise, timings.steps.map { String(format: "%.1f", $0) }.joined(separator: "/"),
+                          timings.decode, videoS, finalTime, timings.load))
+            wanLog(String(format: "memory: peak footprint %.0f MB, peak RSS %.0f MB, now %.0f MB",
+                          MemoryProbe.peakFootprintMB(), Wan22Pipeline.peakResidentMB(), MemoryProbe.residentMB()))
+            wanLog("thermal: start \(thermalStart.label), end \(ProcessInfo.processInfo.thermalState.label)")
+            wanLog("wrote \(url.path) (\(video.frameCount) frames, tokens \(video.tokenIds.count)\(video.truncated ? ", truncated" : ""))")
+            stopGenerationTimer(finalTime: finalTime)
+            memoryFootprintMB = MemoryProbe.peakFootprintMB()
+            wanLastTime = finalTime
+            wanLastMemoryMB = memoryFootprintMB
+            wanVideoVersion += 1
+            wanVideoURL = url
+            statusMessage = "Wan2.2 video ready: Documents/wan22_last.mp4." + note
+            isGenerating = false
+            if pendingMemoryWarningUnload { unloadPipeline(reason: "deferred-memoryWarning") }
+            wanLog("done")
+        } catch Wan22Pipeline.WanError.cancelled {
+            wanLog("cancelled (thermal \(ProcessInfo.processInfo.thermalState.label))")
+            finishCancelled()
+        } catch {
+            wanLog("ERROR: \(error.localizedDescription) (thermal \(ProcessInfo.processInfo.thermalState.label), "
+                   + String(format: "peak footprint %.0f MB)", MemoryProbe.peakFootprintMB()))
+            isGenerating = false
+            unloadPipeline(reason: "generate-error")
+            stopGenerationTimer()
+            errorMessage = "Generation failed: \(error.localizedDescription)"
+        }
+        exitIfRequested()
+    }
+}
+
+/// Looping player for the generated video (AVQueuePlayer + AVPlayerLooper).
+struct LoopingVideoPlayer: View {
+    let url: URL
+    @State private var player: AVQueuePlayer?
+    @State private var looper: AVPlayerLooper?
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .aspectRatio(CGFloat(Wan22Pipeline.width) / CGFloat(Wan22Pipeline.height), contentMode: .fit)
+            .onAppear {
+                let item = AVPlayerItem(url: url)
+                let p = AVQueuePlayer()
+                p.isMuted = true
+                looper = AVPlayerLooper(player: p, templateItem: item)
+                player = p
+                p.play()
+            }
+            .onDisappear {
+                player?.pause()
+                looper?.disableLooping()
+                looper = nil
+                player = nil
+            }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var viewModel = DiffusionViewModel()
     @StateObject private var resourceManager = ModelResourceManager()
@@ -520,35 +809,42 @@ struct ContentView: View {
                 .pickerStyle(.segmented)
                 .disabled(viewModel.isGenerating)
 
-                HStack(alignment: .center, spacing: 10) {
-                    Picker(
-                        "Diffusion steps",
-                        selection: Binding(
-                            get: { viewModel.selectedModel.stepCount },
-                            set: { viewModel.selectSteps($0) }
-                        )
-                    ) {
-                        ForEach(DiffusionModelKind.stepChoices, id: \.self) { steps in
-                            Text("\(steps) steps").tag(steps)
+                if viewModel.selectedModel.isWan {
+                    Text("832×480 · 81 frames · 3 steps")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(secondaryThemeTextColor)
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                } else {
+                    HStack(alignment: .center, spacing: 10) {
+                        Picker(
+                            "Diffusion steps",
+                            selection: Binding(
+                                get: { viewModel.selectedModel.stepCount },
+                                set: { viewModel.selectSteps($0) }
+                            )
+                        ) {
+                            ForEach(DiffusionModelKind.stepChoices, id: \.self) { steps in
+                                Text("\(steps) steps").tag(steps)
+                            }
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(viewModel.isGenerating)
+                        .pickerStyle(.segmented)
+                        .disabled(viewModel.isGenerating)
 
-                    Picker(
-                        "Resolution",
-                        selection: Binding(
-                            get: { viewModel.resolution },
-                            set: { viewModel.selectResolution($0) }
-                        )
-                    ) {
-                        ForEach(SD3Resolution.allCases) { resolution in
-                            Text(resolution.shortLabel).tag(resolution)
+                        Picker(
+                            "Resolution",
+                            selection: Binding(
+                                get: { viewModel.resolution },
+                                set: { viewModel.selectResolution($0) }
+                            )
+                        ) {
+                            ForEach(SD3Resolution.allCases) { resolution in
+                                Text(resolution.shortLabel).tag(resolution)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                        .frame(width: 120)
+                        .disabled(viewModel.isGenerating)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 120)
-                    .disabled(viewModel.isGenerating)
                 }
 
                 if viewModel.kleinFastAvailable {
@@ -598,7 +894,11 @@ struct ContentView: View {
             .padding(.top, 10)
 
             ZStack {
-                if let image = viewModel.generatedImage {
+                if viewModel.selectedModel.isWan, let videoURL = viewModel.wanVideoURL {
+                    LoopingVideoPlayer(url: videoURL)
+                        .id(viewModel.wanVideoVersion)
+                        .cornerRadius(16)
+                } else if let image = viewModel.generatedImage {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFit()
@@ -700,7 +1000,17 @@ struct ContentView: View {
                     .disabled(!canGenerate)
                 }
 
-                if let image = viewModel.generatedImage {
+                if viewModel.selectedModel.isWan, let videoURL = viewModel.wanVideoURL {
+                    ShareLink(item: videoURL) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundColor(.blue)
+                            .frame(width: 48, height: 48)
+                            .background(Color(UIColor.secondarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .disabled(viewModel.isGenerating)
+                } else if let image = viewModel.generatedImage {
                     ShareLink(
                         item: Image(uiImage: image),
                         preview: SharePreview("Generated Image", image: Image(uiImage: image))
@@ -752,6 +1062,7 @@ struct ContentView: View {
         }
         .onAppear {
             viewModel.validateResources()
+            viewModel.startWanAutorunIfRequested()
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didReceiveMemoryWarningNotification
@@ -761,7 +1072,18 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didEnterBackgroundNotification
         )) { _ in
+            appLog("entered background (generating: \(viewModel.isGenerating), idle timer disabled: \(UIApplication.shared.isIdleTimerDisabled))")
             viewModel.unloadPipeline(reason: "backgrounded")
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.willEnterForegroundNotification
+        )) { _ in
+            appLog("will enter foreground")
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIApplication.protectedDataWillBecomeUnavailableNotification
+        )) { _ in
+            appLog("device is locking (protected data will become unavailable)")
         }
         .sheet(isPresented: $isSettingsPresented) {
             ModelSettingsView(
@@ -802,7 +1124,7 @@ struct ModelSettingsView: View {
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(themeTextColor)
 
-                    Text("Download SD3 Medium and FLUX.2 Klein Core ML resources into this app. The files are stored locally and reused across launches.")
+                    Text("Download SD3 Medium and FLUX.2 Klein Core ML resources into this app. The files are stored locally and reused across launches. Wan2.2 video resources are side-loaded.")
                         .font(.system(size: 14))
                         .foregroundColor(secondaryTextColor)
                 }
@@ -816,6 +1138,10 @@ struct ModelSettingsView: View {
                             )
                         }
                     }
+                    ResourceStatusRow(
+                        title: "\(DiffusionModelKind.wan22ThreeStep.resourceLabel) · 832×480",
+                        isReady: resourceManager.hasWanResources()
+                    )
                 }
 
                 if resourceManager.isDownloading {
@@ -835,17 +1161,24 @@ struct ModelSettingsView: View {
                 }
 
                 VStack(spacing: 10) {
-                    Button {
-                        Task {
-                            await resourceManager.downloadSelected(selectedModel, resolution: resolution)
-                            onResourcesChanged()
+                    if selectedModel.isWan {
+                        Text("The Wan2.2 files (about 10 GB) are not hosted for download. Side-load the folder \(DiffusionModelKind.wanResourceFolderName) into Application Support/MobileDiffuserModels or the app bundle.")
+                            .font(.system(size: 13))
+                            .foregroundColor(secondaryTextColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Button {
+                            Task {
+                                await resourceManager.downloadSelected(selectedModel, resolution: resolution)
+                                onResourcesChanged()
+                            }
+                        } label: {
+                            Label("Download \(selectedModel.resourceLabel) · \(resolution.label)", systemImage: "arrow.down.circle")
+                                .frame(maxWidth: .infinity, minHeight: 46)
                         }
-                    } label: {
-                        Label("Download \(selectedModel.resourceLabel) · \(resolution.label)", systemImage: "arrow.down.circle")
-                            .frame(maxWidth: .infinity, minHeight: 46)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(resourceManager.isDownloading)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(resourceManager.isDownloading)
 
                     Button {
                         Task {

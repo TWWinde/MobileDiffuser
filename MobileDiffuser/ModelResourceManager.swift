@@ -1,4 +1,5 @@
 import Foundation
+import StableDiffusion
 
 enum ModelResourceLocations {
     static var modelsRootURL: URL {
@@ -49,7 +50,16 @@ final class ModelResourceManager: ObservableObject {
         await downloadFolders(DiffusionModelKind.sd3Kinds.map { $0.resourceFolderName })
     }
 
+    /// Wan2.2 resources are side-loaded (not hosted): found in the models folder or the app bundle.
+    func hasWanResources() -> Bool {
+        guard let url = SD3PipelineLoader.resolveKleinResourceURL(folderName: DiffusionModelKind.wanResourceFolderName) else {
+            return false
+        }
+        return Wan22Pipeline.missingResources(at: url).isEmpty
+    }
+
     func downloadSelected(_ model: DiffusionModelKind, resolution: SD3Resolution = .default) async {
+        guard !model.isWan else { return }                 // never downloaded: the files are not hosted
         await downloadFolders([model.resourceFolderName(for: resolution)])
     }
 

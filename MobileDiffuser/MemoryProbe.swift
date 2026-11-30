@@ -23,6 +23,19 @@ enum MemoryProbe {
         Double(residentBytes()) / 1_048_576
     }
 
+    /// Peak `phys_footprint` of this process so far (MB), 0 if unavailable.
+    static func peakFootprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kerr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return 0 }
+        return Double(info.ledger_phys_footprint_peak) / 1_048_576
+    }
+
     /// Best-effort total physical memory of the device.
     static func deviceTotalMB() -> Double {
         Double(ProcessInfo.processInfo.physicalMemory) / 1_048_576

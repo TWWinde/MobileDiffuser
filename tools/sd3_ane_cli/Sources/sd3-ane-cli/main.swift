@@ -15,6 +15,15 @@ while i + 1 < argv.count, argv[i].hasPrefix("--") {
     opts[String(argv[i].dropFirst(2))] = argv[i + 1]
     i += 2
 }
+// Wan2.2 TI2V-5B text-to-video: see Wan.swift for the options.
+if opts["wan"] != nil {
+    do { try runWanCLI(opts) } catch {
+        print("[Wan] ERROR: \(error.localizedDescription)")
+        exit(1)
+    }
+    exit(0)
+}
+
 guard let resources = opts["resources"], let out = opts["out"] else {
     print("usage: sd3-ane-cli --resources DIR --out FILE.png [--prompt P] [--steps 4] [--seed 42] [--size 1024] [--units ane|gpu|cpu] [--reseed 1.0]")
     exit(2)
