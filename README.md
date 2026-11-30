@@ -15,9 +15,13 @@ entirely on the iPhone with **Core ML on the Apple Neural Engine (ANE)**:
 - **Stable Diffusion 3 Medium** (2-step and 4-step distilled) — 512 x 512 in
   about 9.4 s and 1024 x 1024 in about 31 s, with
   [ReSeed](https://twwinde.github.io/reseed-project-page/) for seed diversity.
+- **Wan2.2 TI2V-5B** text-to-video (3-step FastWan2.2 weights), including its
+  umT5-XXL text encoder and a tiny decoder — an 81-frame 832 x 480 clip in
+  about 110 s.
 
 Times are warm runs on an iPhone 15 Pro; the app stays at roughly 60–220 MB of
-memory because only one or two small Core ML stages are loaded at a time.
+memory for images and about 410 MB for video, because only one or two Core ML
+stages are loaded at a time.
 
 > This is the **`MCL` branch**: the Core ML / ANE app. The `main` branch is a
 > separate pure-MLX (GPU) rebuild of the app by Dong Wang; the two branches are
@@ -49,13 +53,21 @@ mode). Right: models are downloaded inside the app.
 FLUX.2 Klein, 4 steps, 1024 x 1024, from the same INT8 Core ML stages the app
 uses (rendered on a Mac).
 
+<p>
+  <img src="docs/images/wan22-clips.webp" alt="Four looping Wan2.2 video clips in a 2 x 2 grid: a golden retriever running through sunflowers at sunset, steam rising from a cup of coffee by a window, a red fox walking through a snowy clearing at dawn and a white egret by a misty lake" width="820">
+</p>
+
+Wan2.2 TI2V-5B, 3 steps, 81 frames at 832 x 480, generated on the iPhone 15 Pro's
+Neural Engine; the Mac's Neural Engine returns bit-identical frames. Decoded with
+the tiny taew2_2 decoder.
+
 [![MobileDiffuser demo video](https://img.youtube.com/vi/m5wlOkeY5Bw/maxresdefault.jpg)](https://www.youtube.com/shorts/m5wlOkeY5Bw)
 
 ## Models and app controls
 
 | Control | Choices |
 | --- | --- |
-| Model | `SD3M` · `FLUX.2 Klein` |
+| Model | `SD3M` · `FLUX.2 Klein` · `Wan2.2 Video` |
 | Steps | `2 steps` · `4 steps` |
 | Resolution | `512` · `1024` |
 | ReSeed strength (SD3M, 4 steps) | `off` · `0.5` · `1.0` · `1.5` |
@@ -74,6 +86,9 @@ uses (rendered on a Mac).
 - Guidance is not used (`guidanceScale = 1.0`); both model families are
   guidance-distilled, so every step is a single forward pass.
 - Seeds are random; the seed of each run is printed in the debug log.
+- **Wan2.2 Video** has one fixed setting (3 steps, 81 frames, 832 x 480,
+  text-to-video). The clip plays in a loop and can be shared as an MP4. The app
+  has to stay in the foreground while it generates.
 
 ## Performance
 
@@ -88,11 +103,18 @@ iPhone 15 Pro, iOS 18.5, ANE-first (`cpuAndNeuralEngine`), warm runs.
 | FLUX.2 Klein 4-step, full | 1024 | 1.7 s | 34-38 s | 4.6 s | ~41-45 s | ~230 MB |
 | FLUX.2 Klein 4-step, fast | 1024 | 1.7 s | 16.5 s | 4.3 s | ~22.5 s | ~225 MB |
 
+| Model | Clip | Text | Denoiser | Decoder | Total | App memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Wan2.2 TI2V-5B 3-step | 81 frames, 832 x 480 | 2.9 s | 100.5 s | 0.7 s | ~110 s (104.5 s and 114.2 s in two runs) | ~410 MB |
+
 - The first generation after install compiles the Core ML stages on the phone,
   once: about 45 s for SD3 Medium at 1024, about 3–4 minutes for FLUX.2 Klein.
 - ReSeed adds about 0.2% (18 ms at 512, ~63 ms at 1024, first step only).
 - FLUX.2 Klein at 512 and with 2 steps is converted and verified on a Mac but has
   not been timed on the phone.
+- Wan2.2: the first run takes about 20 minutes because 59 stages are compiled on
+  the phone; re-installing a development build repeats it. A Mac M4 Pro takes
+  56 s per clip, and the phone's output is bit-identical to the Mac's.
 - These are measurements from local device testing, not a benchmark suite.
 
 ## How it works
@@ -109,6 +131,10 @@ iPhone 15 Pro, iOS 18.5, ANE-first (`cpuAndNeuralEngine`), warm runs.
 - **FLUX.2 Klein:** Qwen3-4B is cut to the 27 layers Klein reads from and run as
   nine ANE stages; two fp16 overflow traps in the language model are handled in
   the conversion.
+- **Wan2.2 TI2V-5B:** 59 stages; the padded text is packed exactly into one
+  padding row for cross-attention; the umT5 layers output only their update
+  and the residual stream is summed in fp32 on the CPU; the tiny taew2_2
+  decoder replaces the VAE.
 
 Details and measurements, including what did *not* help:
 
@@ -116,6 +142,7 @@ Details and measurements, including what did *not* help:
 | --- | --- |
 | [docs/ANE_1024.md](docs/ANE_1024.md) | SD3 Medium at 1024, attention cost, negative results, mixed-resolution experiment |
 | [docs/FLUX2_KLEIN.md](docs/FLUX2_KLEIN.md) | FLUX.2 Klein on the ANE, fast mode, overhead measurements, conversion |
+| [docs/WAN22.md](docs/WAN22.md) | Wan2.2 TI2V-5B text-to-video on the ANE, accuracy, iPhone measurements, conversion |
 | [docs/RESEED.md](docs/RESEED.md) | ReSeed on device, numerics, measured overhead |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Runtime design of the original 512 app |
 | [docs/REPRODUCING_MODELS.md](docs/REPRODUCING_MODELS.md) | Step-by-step SD3 Medium conversion |
@@ -139,8 +166,12 @@ Python, pip, Git LFS or CLI is needed, and nothing is downloaded at build time.
 Known gap: the Settings download button fetches one folder at a time, so for
 FLUX.2 Klein at 512 or the fast mode, download the 1024 folder as well.
 
+The Wan2.2 resources (about 10.9 GB) are not hosted. Convert them locally and
+copy the folder to the phone; see [docs/WAN22.md](docs/WAN22.md).
+
 Licenses: Stable Diffusion 3 Medium weights are under the Stability AI Community
-License; FLUX.2 Klein 4B and Qwen3-4B are Apache-2.0.
+License; FLUX.2 Klein 4B and Qwen3-4B are Apache-2.0; Wan2.2 TI2V-5B, the
+FastWan2.2 weights and umT5-XXL are Apache-2.0; taew2_2 is MIT.
 
 ## Quick start
 
@@ -163,7 +194,8 @@ running on a device.
    does not reproduce ANE behaviour.
 
 4. In the app, open Settings (gear icon), download the resources for the model
-   you selected, then generate.
+   you selected, then generate (Wan2.2 is side-loaded instead of downloaded, see
+   [docs/WAN22.md](docs/WAN22.md)).
 
 ## Converting models
 
@@ -186,18 +218,26 @@ pip install -r scripts/requirements.txt
 - **FLUX.2 Klein:** `convert_flux2_klein_split.py`, `convert_qwen3_split.py` and
   `convert_flux2_vae.py` in `tools/ane_probe/scripts/`; commands in
   [docs/FLUX2_KLEIN.md](docs/FLUX2_KLEIN.md).
+- **Wan2.2 TI2V-5B:** entry scripts `convert_wan22_split.py`, `wan22_phase1b.py`,
+  `wan22_coreml_parts.py` and the `t5_*.py` scripts in `tools/ane_probe/scripts/`;
+  details in [docs/WAN22.md](docs/WAN22.md).
+- **SD3.5 Medium (experiment, not in the app):**
+  `tools/ane_probe/scripts/convert_sd35m_split_qchunk.py` converts a 4-step
+  SD3.5 Medium student one block per stage; the resulting folder runs with
+  `sd3-ane-cli`.
 
 ## Repository layout
 
 ```text
 MobileDiffuser/                  SwiftUI app: UI, model selection, resource download
 ml-stable-diffusion/             Patched Swift package: SD3 pipeline, ReSeed,
-                                 Flux2KleinPipeline, tiled decoder
+                                 Flux2KleinPipeline, Wan22Pipeline, UMT5Tokenizer,
+                                 tiled decoder
 scripts/                         Original SD3 Medium conversion and quantization scripts
 tools/ane_probe/                 iOS probe app (per-op placement, latency, memory on
                                  device) and the conversion / evaluation scripts
 tools/sd3_ane_cli/               macOS CLI that runs a resource folder through the
-                                 same pipeline as the app (SD3 and --klein)
+                                 same pipeline as the app (SD3, --klein and --wan)
 docs/                            Design notes and measurements
 ```
 
@@ -208,7 +248,9 @@ model. The app looks in Application Support first, then for a folder of the same
 name bundled into the app.
 
 **The first generation takes minutes.** Core ML is compiling the stages for the
-ANE; this happens once per install and per resource folder.
+ANE; this happens once per install and per resource folder. Wan2.2 needs about
+20 minutes once, and the app must stay in the foreground meanwhile;
+re-installing a development build compiles again.
 
 **A stage never finishes loading.** A stalled on-device ANE compiler blocks later
 loads until the iPhone is rebooted. Reboot, then try again; the same stage
