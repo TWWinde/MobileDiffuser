@@ -288,6 +288,127 @@ func runKlein(_ chain: String) async -> String {
     return out.joined(separator: "\n")
 }
 
+/// SD3 / SD3.5 split chain (Models/<chain>/MultiModalDiffusionTransformerStage0..N.mlmodelc) with REAL inputs,
+/// all raw little-endian float32 in Models/<chain>/:
+///   latent.bin [1,16,L,L] initial noise, text.bin [1,4096,1,154] token_level_text_embeddings (Stage0 layout),
+///   mod.bin [steps,1536] Conditioning output (modulation_inputs) per step, sd3real.json {"sigmas":[...]} (steps+1).
+/// Euler update exactly like DiscreteFlowScheduler.step: denoised = x - v*sigma; d = (x - denoised)/sigma;
+/// x += d*(sigma_next - sigma); the final latent written is the last step's denoised (what the pipeline decodes).
+/// One stage resident at a time. Writes Documents/sd3real_latent.bin (+ sd3real_noise_step1.bin).
+func runSD3Real(_ chain: String, steps reqSteps: Int) async -> String {
+    var out: [String] = []
+    func emit(_ s: String) { log(s); out.append(s) }
+    guard let dir = Bundle.main.url(forResource: chain, withExtension: nil, subdirectory: "Models") else {
+        emit("sd3real chain \(chain) not found"); return out.joined(separator: "\n")
+    }
+    var urls: [URL] = []
+    while true {
+        let u = dir.appending(path: "MultiModalDiffusionTransformerStage\(urls.count).mlmodelc")
+        guard FileManager.default.fileExists(atPath: u.path) else { break }
+        urls.append(u)
+    }
+    let config = MLModelConfiguration()
+    config.computeUnits = .cpuAndNeuralEngine
+    func floats(_ a: MLMultiArray) -> [Float] { MLShapedArray<Float>(converting: a).scalars }
+    func scan(_ a: MLMultiArray) -> String {
+        var mx: Float = 0, nan = 0, inf = 0
+        for v in floats(a) {
+            if v.isNaN { nan += 1 } else if !v.isFinite { inf += 1 } else { mx = max(mx, abs(v)) }
+        }
+        return String(format: "max=%.1f nan=%d inf=%d", mx, nan, inf)
+    }
+    do {
+        let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appending(path: "sd3real.json"))) as! [String: Any]
+        let sigmas = (meta["sigmas"] as! [NSNumber]).map { $0.floatValue }
+        let steps = min(reqSteps, sigmas.count - 1)
+        func load(_ file: String, _ shape: [Int]) throws -> MLMultiArray {
+            let d = try Data(contentsOf: dir.appending(path: file))
+            let a = try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: .float32)
+            precondition(d.count == a.count * 4, "\(file) size mismatch \(d.count) vs \(a.count * 4)")
+            d.withUnsafeBytes { memcpy(a.dataPointer, $0.baseAddress!, d.count) }
+            return a
+        }
+        // Latent side from the json (loading Stage0 here would hide its first-load compile time)
+        let L = (meta["latent"] as? Int) ?? 128
+        let count = 16 * L * L
+        var x = floats(try load("latent.bin", [1, 16, L, L]))
+        let text = try load("text.bin", [1, 4096, 1, 154])
+        let modAll = try load("mod.bin", [sigmas.count - 1, 1536])
+        let mp = modAll.dataPointer.assumingMemoryBound(to: Float.self)
+        emit("sd3real=\(chain) stages=\(urls.count) latent=\(L) steps=\(steps) sigmas=\(sigmas)")
+        emit(memLine("start"))
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        var stepTimes: [Double] = []
+        var firstLoadTotal = 0.0
+        var denoised = x
+        for s in 0..<steps {
+            let ts = Date()
+            var loadSum = 0.0, predSum = 0.0
+            let mod = try MLMultiArray(shape: [1, 1536], dataType: .float32)
+            memcpy(mod.dataPointer, mp.advanced(by: s * 1536), 1536 * 4)
+            let lat = try MLMultiArray(shape: [1, 16, NSNumber(value: L), NSNumber(value: L)], dataType: .float32)
+            x.withUnsafeBufferPointer { memcpy(lat.dataPointer, $0.baseAddress!, count * 4) }
+            var feats: [String: Any] = ["latent_image_embeddings": lat, "token_level_text_embeddings": text,
+                                        "modulation_inputs": mod]
+            var noise: MLMultiArray? = nil
+            for (k, u) in urls.enumerated() {
+                let tl = Date()
+                var m: MLModel? = try MLModel(contentsOf: u, configuration: config)
+                let dl = Date().timeIntervalSince(tl)
+                loadSum += dl
+                if s == 0 { firstLoadTotal += dl; emit(String(format: "first-load stage%d %.2fs", k, dl)) }
+                let tp = Date()
+                let accepted = Set(m!.modelDescription.inputDescriptionsByName.keys)
+                let r = try await m!.prediction(from: MLDictionaryFeatureProvider(dictionary: feats.filter { accepted.contains($0.key) }))
+                predSum += Date().timeIntervalSince(tp)
+                m = nil
+                if let img = r.featureValue(for: "latent_image_embeddings_out")?.multiArrayValue {
+                    let txt = r.featureValue(for: "token_level_text_embeddings_out")!.multiArrayValue!
+                    feats["latent_image_embeddings"] = img
+                    feats["token_level_text_embeddings"] = txt
+                    if s == 0 { emit("step1 stage\(k) img \(scan(img)) txt \(scan(txt))") }
+                } else {
+                    noise = r.featureValue(for: "noise_pred")?.multiArrayValue
+                    if s == 0, let n = noise { emit("step1 stage\(k) noise_pred \(scan(n))") }
+                }
+            }
+            guard let noiseArr = noise else { throw NSError(domain: "sd3real", code: 1, userInfo: [NSLocalizedDescriptionKey: "no noise_pred"]) }
+            let v = floats(noiseArr)
+            if s == 0 {
+                try v.withUnsafeBufferPointer { try Data(buffer: $0).write(to: docs.appending(path: "sd3real_noise_step1.bin")) }
+            }
+            let sigma = sigmas[s], dt = sigmas[s + 1] - sigmas[s]
+            var bad = 0
+            for i in 0..<count {
+                if !v[i].isFinite { bad += 1 }
+                let den = x[i] - v[i] * sigma
+                denoised[i] = den
+                let d = (x[i] - den) / sigma
+                x[i] = x[i] + d * dt
+            }
+            let tdt = Date().timeIntervalSince(ts)
+            stepTimes.append(tdt)
+            if s == 0 { emit(String(format: "first-load total %.1fs (%d stages)", firstLoadTotal, urls.count)) }
+            emit(String(format: "step %d/%d sigma=%.3f->%.3f total=%.2fs load=%.2fs predict=%.2fs noise_nonfinite=%d",
+                        s + 1, steps, sigma, sigmas[s + 1], tdt, loadSum, predSum, bad))
+            emit(memLine("after step \(s + 1)"))
+        }
+        var mx: Float = 0, nf = 0
+        for vv in denoised { if vv.isFinite { mx = max(mx, abs(vv)) } else { nf += 1 } }
+        emit(String(format: "final latent (x0) max=%.3f nonfinite=%d", mx, nf))
+        emit(String(format: "MMDiT %d steps total=%.1fs (steps 2.. avg %.2fs)", stepTimes.count, stepTimes.reduce(0, +),
+                    stepTimes.dropFirst().reduce(0, +) / Double(max(stepTimes.count - 1, 1))))
+        try denoised.withUnsafeBufferPointer { try Data(buffer: $0).write(to: docs.appending(path: "sd3real_latent.bin")) }
+        emit("saved Documents/sd3real_latent.bin [1,16,\(L),\(L)] float32 (+ sd3real_noise_step1.bin)")
+        emit("thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+        emit("RESULT OK \(chain)")
+    } catch {
+        emit("ERROR \(chain): \(error)")
+        emit(memLine("at error"))
+    }
+    return out.joined(separator: "\n")
+}
+
 /// Where does the chain overhead come from? One Klein single-stream stage, three ways:
 ///  A  load once, same float32 inputs every time (the isolated-probe number)
 ///  B  reload the model before every prediction (what the per-stage pipeline does)
@@ -386,6 +507,14 @@ struct ANEProbeApp: App {
             let name = args[i + 1]
             Task.detached {
                 _ = await runKlein(name)
+                log("DONE")
+                exit(0)
+            }
+        } else if let i = args.firstIndex(of: "--sd3real"), i + 1 < args.count {
+            let name = args[i + 1]
+            let n = args.firstIndex(of: "--steps").flatMap { Int(args[$0 + 1]) } ?? 4
+            Task.detached {
+                _ = await runSD3Real(name, steps: n)
                 log("DONE")
                 exit(0)
             }
